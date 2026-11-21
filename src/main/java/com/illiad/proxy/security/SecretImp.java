@@ -10,6 +10,9 @@ import java.security.SecureRandom;
 
 @Component
 public class SecretImp implements Secret {
+    private static final String ALPHANUMERICS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    private static final int ALPHANUMERICS_LENGTH = ALPHANUMERICS.length();
+
     private final Params params;
     private final SecureRandom secureRandom = new SecureRandom();
     private final TokenManager tokenManager;
@@ -55,10 +58,12 @@ public class SecretImp implements Secret {
 
     @Override
     public byte[] offset() {
-        // generate random bytes of length params.min..params.max
+        // generate random alphanumeric bytes of length params.min..params.max
         int offsetLen = params.getMin() + secureRandom.nextInt(params.getMax() - params.getMin());
         byte[] offsetBytes = new byte[offsetLen];
-        secureRandom.nextBytes(offsetBytes);
+        for (int i = 0; i < offsetLen; i++) {
+            offsetBytes[i] = (byte) ALPHANUMERICS.charAt(secureRandom.nextInt(ALPHANUMERICS_LENGTH));
+        }
         return offsetBytes;
     }
 
