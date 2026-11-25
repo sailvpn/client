@@ -369,45 +369,61 @@ public class DtlsHandler extends ChannelDuplexHandler {
         }
 
         synchronized (outboundLock) {
-            ByteBuf netOutBuf = null;
             try {
                 if (sslEngine.getHandshakeStatus() != NOT_HANDSHAKING) {
                     promise.setFailure(new IllegalStateException("DTLS handshake not completed"));
                     return;
                 }
 
+                ByteBuffer appOut = packet.content().nioBuffer();
+                if (!appOut.hasRemaining()) {
+                    promise.setSuccess();
+                    return;
+                }
+
                 int maxPacketSize = sslEngine.getSession().getPacketBufferSize();
-                netOutBuf = ctx.alloc().directBuffer(maxPacketSize);
-                ByteBuffer netOut = netOutBuf.nioBuffer(0, maxPacketSize);
 
-                SSLEngineResult result = sslEngine.wrap(packet.content().nioBuffer(), netOut);
-                Status status = result.getStatus();
+                while (appOut.hasRemaining()) {
+                    ByteBuf netOutBuf = ctx.alloc().directBuffer(maxPacketSize);
+                    ByteBuffer netOut = netOutBuf.nioBuffer(0, maxPacketSize);
 
-                if (status == Status.OK) {
-                    int bytesProduced = result.bytesProduced();
-                    if (bytesProduced > 0) {
-                        netOutBuf.writerIndex(bytesProduced);
-                        ctx.write(new DatagramPacket(netOutBuf, packet.recipient(), packet.sender()), promise);
-                        netOutBuf = null; // Ownership transferred to Netty outbound pipeline
-                    } else {
-                        promise.setSuccess();
+                    try {
+                        SSLEngineResult result = sslEngine.wrap(appOut, netOut);
+                        Status status = result.getStatus();
+
+                        if (status == Status.OK) {
+                            int bytesProduced = result.bytesProduced();
+                            if (bytesProduced > 0) {
+                                netOutBuf.writerIndex(bytesProduced);
+                                // Pass the caller's promise only on the final DTLS record
+                                ChannelPromise writePromise = appOut.hasRemaining() ? ctx.voidPromise() : promise;
+                                ctx.write(new DatagramPacket(netOutBuf, packet.recipient(), packet.sender()), writePromise);
+                                netOutBuf = null; // Ownership transferred to Netty
+                            } else if (!appOut.hasRemaining()) {
+                                promise.setSuccess();
+                            }
+                        } else if (status == Status.BUFFER_OVERFLOW) {
+                            maxPacketSize = sslEngine.getSession().getPacketBufferSize();
+                            continue;
+                        } else {
+                            promise.setFailure(new SSLException("Encryption failed: " + status));
+                            break;
+                        }
+                    } finally {
+                        if (netOutBuf != null) {
+                            netOutBuf.release();
+                        }
                     }
-                } else if (status == Status.BUFFER_OVERFLOW) {
-                    promise.setFailure(new SSLException("Output buffer overflow"));
-                } else {
-                    promise.setFailure(new SSLException("Encryption failed: " + status));
                 }
             } catch (SSLException e) {
                 promise.setFailure(e);
                 ctx.fireExceptionCaught(e);
             } finally {
-                if (netOutBuf != null) {
-                    netOutBuf.release();
-                }
                 packet.release();
             }
         }
     }
+
 
     // =================================================================
     // DTLS Retransmission (RFC 6347 Section 4.2.4 — Fixed Interval)
