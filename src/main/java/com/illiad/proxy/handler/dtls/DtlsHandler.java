@@ -142,7 +142,8 @@ public class DtlsHandler extends ChannelDuplexHandler {
 
     /**
      * Decrypts application data datagrams and forwards plaintexts downstream.
-     * Loops until all coalesced DTLS records in the UDP datagram are processed.
+     * Ignores SSLException from residual/stale handshake datagrams over UDP
+     * instead of tearing down the active session.
      */
     private void decrypt(DatagramPacket packet) {
         ByteBuffer netIn = packet.content().nioBuffer();
@@ -164,12 +165,15 @@ public class DtlsHandler extends ChannelDuplexHandler {
                             appInBuf.writerIndex(bytesProduced);
                             context.fireChannelRead(new DatagramPacket(appInBuf, packet.recipient(), packet.sender()));
                             appInBuf = null; // Ownership transferred to next handler
+                        } else {
+                            throw new SSLException("Decryption produced no application data");
                         }
                     } else if (status == Status.BUFFER_OVERFLOW) {
                         maxAppSize = sslEngine.getSession().getApplicationBufferSize();
                         continue;
                     } else if (status == Status.CLOSED) {
-                        log.warn("SSL engine closed during decrypt");
+                        log.info("DTLS session closed by peer");
+                        cleanup();
                         context.close();
                         break;
                     } else if (status == Status.BUFFER_UNDERFLOW) {
@@ -177,22 +181,22 @@ public class DtlsHandler extends ChannelDuplexHandler {
                         break;
                     }
 
-                    // Handle post-handshake messages (e.g., TLS 1.3 NewSessionTicket or KeyUpdate)
+                    // Handle peer's retransmitted final Finished flight (NEED_WRAP)
+                    // or post-handshake messages (e.g., TLS 1.3 NewSessionTicket / KeyUpdate)
                     if (hsStatus != NOT_HANDSHAKING) {
                         doHandshake(null);
                         break;
                     }
+                } catch (SSLException e) {
+                    // Do NOT close the channel on inbound UDP unwrap errors:
+                    // residual handshake packets, replays, or corrupt datagrams are expected over UDP.
+                    log.debug("Ignoring inbound DTLS unwrap error (likely residual/stale packet): {}", e.getMessage());
                 } finally {
                     if (appInBuf != null) {
                         appInBuf.release();
                     }
                 }
             }
-        } catch (SSLException e) {
-            log.error("Decryption error", e);
-            cleanup();
-            context.fireExceptionCaught(e);
-            context.close();
         } finally {
             packet.release();
         }
@@ -219,76 +223,85 @@ public class DtlsHandler extends ChannelDuplexHandler {
             HandshakeStatus hsStatus = sslEngine.getHandshakeStatus();
 
             while (hsStatus != NOT_HANDSHAKING) {
-                if (hsStatus == NEED_UNWRAP) {
-                    if (netIn == null || !netIn.hasRemaining()) {
-                        break; // Wait for the next inbound datagram
-                    }
 
-                    ByteBuffer appIn = appInBuf.nioBuffer(0, maxAppSize);
-                    SSLEngineResult result = sslEngine.unwrap(netIn, appIn);
-                    Status uStatus = result.getStatus();
-
-                    if (uStatus == Status.BUFFER_UNDERFLOW) {
-                        break; // Incomplete DTLS record; wait for next datagram
-                    } else if (uStatus == Status.BUFFER_OVERFLOW) {
-                        appInBuf.release();
-                        maxAppSize = sslEngine.getSession().getApplicationBufferSize();
-                        appInBuf = context.alloc().directBuffer(maxAppSize);
-                        continue;
-                    } else if (uStatus == Status.CLOSED) {
-                        throw new SSLException("SSL engine closed during handshake");
-                    }
-
-                    // Inbound record validly processed — stop retransmitting our previous flight
-                    cancelRetransmission();
-
-                } else if (hsStatus == NEED_UNWRAP_AGAIN) {
-                    ByteBuffer appIn = appInBuf.nioBuffer(0, maxAppSize);
-                    SSLEngineResult result = sslEngine.unwrap(emptyBuffer, appIn);
-                    Status uStatus = result.getStatus();
-
-                    if (uStatus == Status.BUFFER_UNDERFLOW) {
-                        break;
-                    } else if (uStatus == Status.BUFFER_OVERFLOW) {
-                        appInBuf.release();
-                        maxAppSize = sslEngine.getSession().getApplicationBufferSize();
-                        appInBuf = context.alloc().directBuffer(maxAppSize);
-                        continue;
-                    } else if (uStatus == Status.CLOSED) {
-                        throw new SSLException("SSL engine closed during handshake");
-                    }
-
-                } else if (hsStatus == NEED_WRAP) {
-                    // Wrap and send one JSSE-fragmented DTLS record per iteration
-                    wrapAndSendHandshakeRecord(peer, local);
-
-                } else if (hsStatus == NEED_TASK) {
-                    List<Runnable> tasks = new ArrayList<>();
-                    Runnable task;
-                    while ((task = sslEngine.getDelegatedTask()) != null) {
-                        tasks.add(task);
-                    }
-
-                    if (!tasks.isEmpty()) {
-                        AtomicInteger remainingTasks = new AtomicInteger(tasks.size());
-                        for (Runnable currentTask : tasks) {
-                            sslTaskExecutor.execute(() -> {
-                                try {
-                                    currentTask.run();
-                                } finally {
-                                    // Resume handshake on the EventLoop once all tasks finish
-                                    if (remainingTasks.decrementAndGet() == 0) {
-                                        context.executor().execute(() -> doHandshake(null));
-                                    }
-                                }
-                            });
+                try {
+                    if (hsStatus == NEED_UNWRAP) {
+                        if (netIn == null || !netIn.hasRemaining()) {
+                            break; // Wait for the next inbound datagram
                         }
-                        // Exit loop immediately while background tasks run
-                        return;
+
+                        ByteBuffer appIn = appInBuf.nioBuffer(0, maxAppSize);
+                        SSLEngineResult result = sslEngine.unwrap(netIn, appIn);
+                        Status uStatus = result.getStatus();
+
+                        if (uStatus == Status.BUFFER_UNDERFLOW) {
+                            break; // Incomplete DTLS record; wait for next datagram
+                        } else if (uStatus == Status.BUFFER_OVERFLOW) {
+                            appInBuf.release();
+                            maxAppSize = sslEngine.getSession().getApplicationBufferSize();
+                            appInBuf = context.alloc().directBuffer(maxAppSize);
+                            continue;
+                        } else if (uStatus == Status.CLOSED) {
+                            throw new SSLException("SSL engine closed during handshake");
+                        }
+
+                        // Inbound record validly processed — stop retransmitting our previous flight
+                        cancelRetransmission();
+
+                    } else if (hsStatus == NEED_UNWRAP_AGAIN) {
+                        ByteBuffer appIn = appInBuf.nioBuffer(0, maxAppSize);
+                        SSLEngineResult result = sslEngine.unwrap(emptyBuffer, appIn);
+                        Status uStatus = result.getStatus();
+
+                        if (uStatus == Status.BUFFER_UNDERFLOW) {
+                            break;
+                        } else if (uStatus == Status.BUFFER_OVERFLOW) {
+                            appInBuf.release();
+                            maxAppSize = sslEngine.getSession().getApplicationBufferSize();
+                            appInBuf = context.alloc().directBuffer(maxAppSize);
+                            continue;
+                        } else if (uStatus == Status.CLOSED) {
+                            throw new SSLException("SSL engine closed during handshake");
+                        }
+
+                    } else if (hsStatus == NEED_WRAP) {
+                        // Wrap and send one JSSE-fragmented DTLS record per iteration
+                        wrapAndSendHandshakeRecord(peer, local);
+
+                    } else if (hsStatus == NEED_TASK) {
+                        List<Runnable> tasks = new ArrayList<>();
+                        Runnable task;
+                        while ((task = sslEngine.getDelegatedTask()) != null) {
+                            tasks.add(task);
+                        }
+
+                        if (!tasks.isEmpty()) {
+                            AtomicInteger remainingTasks = new AtomicInteger(tasks.size());
+                            for (Runnable currentTask : tasks) {
+                                sslTaskExecutor.execute(() -> {
+                                    try {
+                                        currentTask.run();
+                                    } finally {
+                                        // Resume handshake on the EventLoop once all tasks finish
+                                        if (remainingTasks.decrementAndGet() == 0) {
+                                            context.executor().execute(() -> doHandshake(null));
+                                        }
+                                    }
+                                });
+                            }
+                            // Exit loop immediately while background tasks run
+                            return;
+                        }
                     }
+
+                    hsStatus = sslEngine.getHandshakeStatus();
+
+                } catch (SSLException e) {
+                    // Do NOT close the channel on inbound UDP unwrap errors:
+                    // residual handshake packets, replays, or corrupt datagrams are expected over UDP.
+                    log.debug("Ignoring inbound DTLS unwrap error (likely residual/stale packet): {}", e.getMessage());
                 }
 
-                hsStatus = sslEngine.getHandshakeStatus();
             }
 
             // If this turn generated outbound handshake records, flush and arm retransmission
@@ -306,12 +319,6 @@ public class DtlsHandler extends ChannelDuplexHandler {
                 }
             }
 
-        } catch (SSLException e) {
-            log.error("DTLS handshake failed", e);
-            cleanup();
-            handshakePromise.tryFailure(e);
-            context.fireExceptionCaught(e);
-            context.close();
         } finally {
             appInBuf.release();
             if (packet != null) {
@@ -344,6 +351,8 @@ public class DtlsHandler extends ChannelDuplexHandler {
                         currentFlightFragments.add(netOutBuf.retainedDuplicate());
                         context.write(new DatagramPacket(netOutBuf, recipient, sender));
                         netOutBuf = null; // Ownership transferred to Netty outbound pipeline
+                    } else {
+                        throw new SSLException("Handshake wrap produced no output");
                     }
                 } else if (wStatus == Status.BUFFER_OVERFLOW) {
                     throw new SSLException("Handshake output buffer overflow");
@@ -360,6 +369,7 @@ public class DtlsHandler extends ChannelDuplexHandler {
 
     /**
      * Encrypts outgoing application data datagrams and sends them over the channel.
+     * Loops until all bytes in packet.content() are wrapped into JSSE-sized DTLS records.
      */
     @Override
     public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
@@ -395,10 +405,10 @@ public class DtlsHandler extends ChannelDuplexHandler {
                             int bytesProduced = result.bytesProduced();
                             if (bytesProduced > 0) {
                                 netOutBuf.writerIndex(bytesProduced);
-                                // Pass the caller's promise only on the final DTLS record
+                                // Complete caller's promise only on the final DTLS record
                                 ChannelPromise writePromise = appOut.hasRemaining() ? ctx.voidPromise() : promise;
                                 ctx.write(new DatagramPacket(netOutBuf, packet.recipient(), packet.sender()), writePromise);
-                                netOutBuf = null; // Ownership transferred to Netty
+                                netOutBuf = null; // Ownership transferred to Netty outbound pipeline
                             } else if (!appOut.hasRemaining()) {
                                 promise.setSuccess();
                             }
@@ -409,15 +419,16 @@ public class DtlsHandler extends ChannelDuplexHandler {
                             promise.setFailure(new SSLException("Encryption failed: " + status));
                             break;
                         }
+                    } catch (SSLException e) {
+                        // Do NOT close the channel on inbound UDP unwrap errors:
+                        // residual handshake packets, replays, or corrupt datagrams are expected over UDP.
+                        log.debug("Ignoring inbound DTLS unwrap error (likely residual/stale packet): {}", e.getMessage());
                     } finally {
                         if (netOutBuf != null) {
                             netOutBuf.release();
                         }
                     }
                 }
-            } catch (SSLException e) {
-                promise.setFailure(e);
-                ctx.fireExceptionCaught(e);
             } finally {
                 packet.release();
             }
