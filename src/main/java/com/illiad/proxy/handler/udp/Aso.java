@@ -14,9 +14,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class Aso {
     private final Channel associate;
     private final Channel bind;
-    private InetSocketAddress source;
-    private Channel fwdAssociate;
-    private Channel forward;
+    private volatile InetSocketAddress source;
+    private volatile Channel fwdAssociate;
+    private volatile Channel forward;
 
     // A thread-safe queue to buffer packets while the upstream handshake is in-flight
     private final Queue<ByteBuf> packetBuffer = new ConcurrentLinkedQueue<>();
@@ -28,15 +28,18 @@ public class Aso {
         this.bind = bind;
     }
 
+    public boolean isCleaned() {
+        return cleaned.get();
+    }
+
     /**
      * Clear and close all sockets safely, cleaning up any buffered packets.
      */
-    public void closeAll() {
+    public synchronized void closeAll() {
         if (!cleaned.compareAndSet(false, true)) {
             return;
         }
 
-        // Release any stashed buffers to prevent severe direct memory leaks
         ByteBuf bufferedPacket;
         while ((bufferedPacket = packetBuffer.poll()) != null) {
             ReferenceCountUtil.release(bufferedPacket);
@@ -58,5 +61,6 @@ public class Aso {
         }
     }
 }
+
 
 

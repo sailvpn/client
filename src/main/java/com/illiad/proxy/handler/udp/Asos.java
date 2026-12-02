@@ -18,7 +18,6 @@ public class Asos {
     private final Map<ChannelId, Aso> fwdAssociateIndex = new ConcurrentHashMap<>();
     private final Map<ChannelId, Aso> forwardIndex = new ConcurrentHashMap<>();
 
-    // the init of Aso
     public boolean initAso(Channel associate, Channel bind) {
         if (associate == null || bind == null) return false;
 
@@ -28,39 +27,30 @@ public class Asos {
         return true;
     }
 
-    /**
-     * Atomically maps the newly discovered UDP client source address to the session registry.
-     * This keeps mapping logic contained inside the registry component where it belongs.
-     */
     public void bindSource(Aso aso, InetSocketAddress sourceAddress) {
         if (aso == null || sourceAddress == null) return;
-
-        // Check if the source is already bound to prevent redundant map writes
-        if (aso.getSource() == null) {
-            aso.setSource(sourceAddress);
-
-            // Safely update the index inside the ConcurrentHashMap
-            sourceIndex.put(sourceAddress, aso);
+        synchronized (aso) {
+            if (aso.isCleaned()) return;
+            if (aso.getSource() == null) {
+                aso.setSource(sourceAddress);
+                sourceIndex.put(sourceAddress, aso);
+            }
         }
     }
 
-    /**
-     * Maps the newly connected upstream TCP control channel to the session registry.
-     * Safely closes and evicts any hanging previous connections to ensure clean self-healing.
-     */
     public void bindFwdAssociate(Aso aso, Channel fwdAssociate) {
-
-        if (aso != null && fwdAssociate != null) {
-            // 1. Fetch the previous connection leg reference
+        if (aso == null || fwdAssociate == null) return;
+        synchronized (aso) {
+            if (aso.isCleaned()) {
+                if (fwdAssociate.isOpen()) fwdAssociate.close();
+                return;
+            }
             Channel oldFwdAssociate = aso.getFwdAssociate();
-            // 2. Bind the new active connection leg references cleanly
             aso.setFwdAssociate(fwdAssociate);
             fwdAssociateIndex.put(fwdAssociate.id(), aso);
-            if (oldFwdAssociate != null) {
-                // Remove its lookup tracking index immediately
-                fwdAssociateIndex.remove(oldFwdAssociate.id());
 
-                // If it's still running or hanging in a half-dead state, force a clean close
+            if (oldFwdAssociate != null && oldFwdAssociate != fwdAssociate) {
+                fwdAssociateIndex.remove(oldFwdAssociate.id());
                 if (oldFwdAssociate.isOpen()) {
                     oldFwdAssociate.close();
                 }
@@ -69,22 +59,30 @@ public class Asos {
     }
 
     public void debindFwdAssociate(Aso aso, Channel fwdAssociate) {
-        if (aso != null && fwdAssociate != null) {
+        if (aso == null || fwdAssociate == null) return;
+        synchronized (aso) {
             fwdAssociateIndex.remove(fwdAssociate.id());
-            aso.setFwdAssociate(null);
+            if (aso.getFwdAssociate() == fwdAssociate) {
+                aso.setFwdAssociate(null);
+            }
             if (fwdAssociate.isOpen()) {
                 fwdAssociate.close();
             }
         }
     }
 
-
     public void bindForward(Aso aso, Channel forward) {
-        if (aso != null && forward != null) {
+        if (aso == null || forward == null) return;
+        synchronized (aso) {
+            if (aso.isCleaned()) {
+                if (forward.isOpen()) forward.close();
+                return;
+            }
             Channel oldFwd = aso.getForward();
             aso.setForward(forward);
             forwardIndex.put(forward.id(), aso);
-            if (oldFwd != null) {
+
+            if (oldFwd != null && oldFwd != forward) {
                 forwardIndex.remove(oldFwd.id());
                 if (oldFwd.isOpen()) {
                     oldFwd.close();
@@ -94,9 +92,12 @@ public class Asos {
     }
 
     public void debindForward(Aso aso, Channel forward) {
-        if (aso != null && forward != null) {
+        if (aso == null || forward == null) return;
+        synchronized (aso) {
             forwardIndex.remove(forward.id());
-            aso.setForward(null);
+            if (aso.getForward() == forward) {
+                aso.setForward(null);
+            }
             if (forward.isOpen()) {
                 forward.close();
             }
@@ -156,14 +157,15 @@ public class Asos {
     }
 
     private void cleanIndexesAndClose(Aso aso) {
-        if (aso.getSource() != null) sourceIndex.remove(aso.getSource());
-        if (aso.getBind() != null) bindIndex.remove(aso.getBind().id());
-        if (aso.getAssociate() != null) associateIndex.remove(aso.getAssociate().id());
-        if (aso.getFwdAssociate() != null) fwdAssociateIndex.remove(aso.getFwdAssociate().id());
-        if (aso.getForward() != null) forwardIndex.remove(aso.getForward().id());
+        synchronized (aso) {
+            if (aso.getSource() != null) sourceIndex.remove(aso.getSource());
+            if (aso.getBind() != null) bindIndex.remove(aso.getBind().id());
+            if (aso.getAssociate() != null) associateIndex.remove(aso.getAssociate().id());
+            if (aso.getFwdAssociate() != null) fwdAssociateIndex.remove(aso.getFwdAssociate().id());
+            if (aso.getForward() != null) forwardIndex.remove(aso.getForward().id());
 
-        // Execute clean, non-leaking teardown of the entire session context
-        aso.closeAll();
+            aso.closeAll();
+        }
     }
 
     @PreDestroy
@@ -184,6 +186,8 @@ public class Asos {
             if (aso != null) aso.closeAll();
         });
         forwardIndex.clear();
+        sourceIndex.clear();
     }
 }
+
 

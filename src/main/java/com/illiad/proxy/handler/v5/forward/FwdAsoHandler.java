@@ -1,14 +1,21 @@
 package com.illiad.proxy.handler.v5.forward;
 
 import com.illiad.proxy.ParamBus;
-import com.illiad.proxy.handler.udp.Aso;
 import com.illiad.proxy.codec.v5.PseudoResDecoder;
 import com.illiad.proxy.codec.v5.V5ClientDecoder;
-import com.illiad.proxy.handler.udp.UdpRelayHandler;
+import com.illiad.proxy.handler.udp.Aso;
 import com.illiad.proxy.handler.udp.SessionState;
+import com.illiad.proxy.handler.udp.UdpRelayHandler;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
-import io.netty.channel.*;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelDuplexHandler;
+import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
+import io.netty.channel.ChannelPipeline;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.codec.socksx.v5.DefaultSocks5CommandRequest;
@@ -18,12 +25,14 @@ import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.ReferenceCountUtil;
+import lombok.extern.slf4j.Slf4j;
 
 /**
  * UDP_ASSOCIATE handler facing the upstream SOCKS5 server.
- * Extends ChannelInboundHandlerAdapter to cleanly intercept a simple string literal token
- * and launch the asynchronous upstream TCP/DTLS proxy handshake.
+ * Intercepts the UPSTREAM_SETUP trigger token and launches the asynchronous
+ * upstream TCP/TLS + SOCKS5 UDP_ASSOCIATE handshake.
  */
+@Slf4j
 public class FwdAsoHandler extends ChannelInboundHandlerAdapter {
     private final ParamBus bus;
 
@@ -33,96 +42,100 @@ public class FwdAsoHandler extends ChannelInboundHandlerAdapter {
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
-        // Verify this is our intended simple trigger string token
-        if (bus.utils.UPSTREAM_SETUP.equals(msg)) {
-
-            // Fetch the overarching session tracker via the inbound UDP binding channel ID
-            Aso aso = bus.asos.getAsoByBind(ctx.channel());
-            if (aso == null) {
-                resetAndPurgeSession(ctx.channel(), null);
-                ctx.pipeline().remove(this);
-                return;
-            }
-
-            Bootstrap cb = new Bootstrap();
-            // Reuses Netty's exact network context to map thread execution loops natively
-            cb.group(ctx.channel().eventLoop())
-                    .channel(NioSocketChannel.class)
-                    .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 10000)
-                    .handler(new ChannelInitializer<SocketChannel>() {
-                        @Override
-                        protected void initChannel(SocketChannel sc) {
-                            // Left empty intentionally as handlers are added dynamically post-connect
-                        }
-                    });
-
-            final Channel udpBindChannel = ctx.channel();
-
-            ctx.pipeline().remove(this);
-
-            // Initiate the proxy connection using the clean bootstrap instance
-            cb.connect(bus.params.getRemoteHost(), bus.params.getRemotePort())
-                    .addListener((ChannelFutureListener) future -> {
-                        if (future.isSuccess()) {
-                            Channel ch = future.channel();
-                            bus.asos.bindFwdAssociate(aso, ch);
-
-                            String sni = bus.params.getSni();
-                            if (sni == null || sni.isEmpty()) {
-                                sni = bus.params.getRemoteHost();
-                            }
-
-                            SslHandler sslHandler = bus.cert.sslCtx.newHandler(ch.alloc(), sni, bus.params.getRemotePort());
-                            ChannelPipeline pipeline = ch.pipeline();
-                            pipeline.addLast(sslHandler);
-
-                            sslHandler.handshakeFuture().addListener(future1 -> {
-                                if (future1.isSuccess()) {
-                                    DefaultSocks5CommandRequest asoReq = new DefaultSocks5CommandRequest(
-                                            Socks5CommandType.UDP_ASSOCIATE,
-                                            Socks5AddressType.IPv4,
-                                            bus.utils.IPV4_ZERO_Addr,
-                                            bus.utils.IPV4_ZERO_PORT
-                                    );
-
-                                    // Assemble backend logic components inline
-                                    pipeline.addFirst(new IdleStateHandler(0, 0, 60), new ChannelDuplexHandler() {
-                                        @Override
-                                        public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
-                                            if (evt instanceof IdleStateEvent) {
-                                                bus.asos.debindFwdAssociate(aso, ctx.channel());
-                                                bus.asos.debindForward(aso, aso.getForward());
-                                            } else {
-                                                super.userEventTriggered(ctx, evt);
-                                            }
-                                        }
-                                    });
-
-                                    pipeline.addLast(bus.namer.generateName(), bus.v5ClientEncoder)
-                                            .addLast(new PseudoResDecoder())
-                                            .addLast(bus.namer.generateName(), new V5ClientDecoder(bus))
-                                            .addLast(bus.namer.generateName(), new FwdAsoAckHandler(bus))
-                                            .channel()
-                                            .writeAndFlush(asoReq).addListener((ChannelFutureListener) future2 -> {
-                                                if (!future2.isSuccess()) {
-                                                    resetAndPurgeSession(udpBindChannel, aso);
-                                                    bus.asos.debindFwdAssociate(aso, ch);
-                                                }
-                                            });
-                                } else {
-                                    resetAndPurgeSession(udpBindChannel, aso);
-                                    bus.asos.debindFwdAssociate(aso, ch);
-                                }
-                            });
-                        } else {
-                            resetAndPurgeSession(udpBindChannel, aso);
-                            bus.asos.debindFwdAssociate(aso, future.channel());
-                        }
-                    });
-        } else {
-            // other unknown object passes through, propagate it down the pipeline untouched
+        if (!bus.utils.UPSTREAM_SETUP.equals(msg)) {
             ctx.fireChannelRead(msg);
+            return;
         }
+
+        final Channel udpBindChannel = ctx.channel();
+        ctx.pipeline().remove(this);
+
+        Aso aso = bus.asos.getAsoByBind(udpBindChannel);
+        if (aso == null) {
+            resetAndPurgeSession(udpBindChannel, null);
+            return;
+        }
+
+        String rawSni = bus.params.getSni();
+        final String sni = (rawSni == null || rawSni.isEmpty()) ? bus.params.getRemoteHost() : rawSni;
+
+        Bootstrap cb = new Bootstrap();
+        cb.group(udpBindChannel.eventLoop())
+                .channel(NioSocketChannel.class)
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 10000)
+                .handler(new ChannelInitializer<SocketChannel>() {
+                    @Override
+                    protected void initChannel(SocketChannel sc) {
+                        // Attach SslHandler before connect() so TLS handshake starts cleanly on channelActive
+                        SslHandler sslHandler = bus.cert.sslCtx.newHandler(sc.alloc(), sni, bus.params.getRemotePort());
+                        sc.pipeline().addLast("ssl", sslHandler);
+                    }
+                });
+
+        cb.connect(bus.params.getRemoteHost(), bus.params.getRemotePort())
+                .addListener((ChannelFutureListener) future -> {
+                    if (!future.isSuccess()) {
+                        log.warn("Failed to connect upstream TCP associate: {}", future.cause().getMessage());
+                        resetAndPurgeSession(udpBindChannel, aso);
+                        return;
+                    }
+
+                    Channel ch = future.channel();
+                    bus.asos.bindFwdAssociate(aso, ch);
+
+                    // Ensure UdpRelayHandler resets if the TCP associate channel closes unexpectedly
+                    ch.closeFuture().addListener(closeFuture -> {
+                        bus.asos.debindFwdAssociate(aso, ch);
+                        if (aso.getForward() != null) {
+                            bus.asos.debindForward(aso, aso.getForward());
+                        }
+                        resetAndPurgeSession(udpBindChannel, aso);
+                    });
+
+                    ChannelPipeline pipeline = ch.pipeline();
+                    SslHandler sslHandler = pipeline.get(SslHandler.class);
+
+                    sslHandler.handshakeFuture().addListener(tlsFuture -> {
+                        if (!tlsFuture.isSuccess()) {
+                            log.warn("Upstream TLS handshake failed: {}", tlsFuture.cause().getMessage());
+                            resetAndPurgeSession(udpBindChannel, aso);
+                            ch.close();
+                            return;
+                        }
+
+                        DefaultSocks5CommandRequest asoReq = new DefaultSocks5CommandRequest(
+                                Socks5CommandType.UDP_ASSOCIATE,
+                                Socks5AddressType.IPv4,
+                                bus.utils.IPV4_ZERO_Addr,
+                                bus.utils.IPV4_ZERO_PORT
+                        );
+
+                        pipeline.addFirst(new IdleStateHandler(0, 0, 60), new ChannelDuplexHandler() {
+                            @Override
+                            public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+                                if (evt instanceof IdleStateEvent) {
+                                    ctx.close(); // Triggers closeFuture cleanup automatically
+                                } else {
+                                    super.userEventTriggered(ctx, evt);
+                                }
+                            }
+                        });
+
+                        pipeline.addLast(new PseudoResDecoder())
+                                .addLast(bus.namer.generateName(), bus.v5ClientEncoder)
+                                .addLast(bus.namer.generateName(), new V5ClientDecoder(bus))
+                                .addLast(bus.namer.generateName(), new FwdAsoAckHandler(bus))
+                                .channel()
+                                .writeAndFlush(asoReq)
+                                .addListener((ChannelFutureListener) writeFuture -> {
+                                    if (!writeFuture.isSuccess()) {
+                                        log.warn("Failed to send SOCKS5 UDP_ASSOCIATE request: {}", writeFuture.cause().getMessage());
+                                        resetAndPurgeSession(udpBindChannel, aso);
+                                        ch.close();
+                                    }
+                                });
+                    });
+                });
     }
 
     /**
@@ -147,3 +160,4 @@ public class FwdAsoHandler extends ChannelInboundHandlerAdapter {
         }
     }
 }
+

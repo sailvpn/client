@@ -4,23 +4,28 @@ import com.illiad.proxy.ParamBus;
 import com.illiad.proxy.handler.v5.forward.FwdAsoHandler;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
-import io.netty.channel.*;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.socket.DatagramPacket;
-import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.util.ReferenceCountUtil;
 import lombok.Setter;
+import lombok.extern.slf4j.Slf4j;
 
 import java.net.InetSocketAddress;
 
 /**
  * High-performance, thread-safe UDP proxy data router driven by a strict state enum.
- * Implements an immediate chronological FIFO queue buffer to prevent out-of-order data corruption.
+ * Implements a bounded chronological FIFO queue buffer to prevent out-of-order data corruption.
  */
+@Slf4j
 public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket> {
+
+    private static final int MAX_BUFFER_PACKETS = 256;
 
     private final ParamBus bus;
 
-    // Volatile guarantees atomic visibility across different Netty EventLoop threads
     @Setter
     private volatile SessionState state = SessionState.DISCONNECTED;
 
@@ -32,21 +37,27 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
     public void channelRead0(ChannelHandlerContext ctx, DatagramPacket packet) {
         Aso aso = bus.asos.getAsoByBind(ctx.channel());
         if (aso == null) {
-            ctx.fireExceptionCaught(new RuntimeException("UDPRelayHandler, Aso null... "));
+            ctx.fireExceptionCaught(new RuntimeException("UDPRelayHandler, Aso null..."));
             return;
         }
 
-        // always buffer current packet first
+        // Prevent unbounded direct-memory growth while CONNECTING
+        if (aso.getPacketBuffer().size() >= MAX_BUFFER_PACKETS) {
+            log.warn("Dropping UDP packet: outbound buffer queue full ({} packets)", MAX_BUFFER_PACKETS);
+            return;
+        }
+
+        // Always buffer current packet first
         aso.getPacketBuffer().add(packet.content().retainedDuplicate());
 
         try {
-            // 1. Bind client source address
+            // 1. Bind local client source address
             InetSocketAddress sender = packet.sender();
             if (aso.getSource() == null && sender != null) {
                 bus.asos.bindSource(aso, sender);
             }
 
-            // 2. Renew associate channel (TCP) idle timer
+            // 2. Renew associate channel (TCP) idle timers
             Channel associate = aso.getAssociate();
             if (associate != null && associate.isActive()) {
                 associate.writeAndFlush(Unpooled.EMPTY_BUFFER);
@@ -56,12 +67,10 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
                 fwdAssociate.writeAndFlush(Unpooled.EMPTY_BUFFER);
             }
 
-            // =================================================================
-            // STATE MACHINE ENFORCEMENT
-            // =================================================================
+            // 3. State machine enforcement
             switch (this.state) {
                 case CONNECTING:
-                    // Handshake in-flight. New packets accumulate safely in the buffer queue.
+                    // Handshake in-flight; packets accumulate safely in the FIFO queue
                     return;
 
                 case DISCONNECTED:
@@ -70,17 +79,13 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
 
                 case CONNECTED:
                     Channel forward = aso.getForward();
-                    // Self-healing edge case: If the link dropped silently, trigger a reconnect
                     if (forward == null || !forward.isActive()) {
                         reconnect(ctx, aso);
                         return;
                     }
-
-                    // Flush packet queue (Lossless FIFO)
                     flushQueue(aso);
                     break;
             }
-
         } catch (Throwable t) {
             ctx.fireExceptionCaught(t);
         }
@@ -103,14 +108,13 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
             return;
         }
 
-        // Check forward.isWritable() to prevent over-allocating memory if the network is saturated
-        while (forward.isWritable() && !aso.getPacketBuffer().isEmpty()) {
+        while (forward.isWritable()) {
             ByteBuf byteBuf = aso.getPacketBuffer().poll();
+            if (byteBuf == null) {
+                break;
+            }
+            // sendOutboundPacket takes full ownership of byteBuf (releases on failure)
             if (!sendOutboundPacket(forward, byteBuf)) {
-                // Explicitly release the packet we just polled so it doesn't leak memory!
-                ReferenceCountUtil.release(byteBuf);
-
-                // Wipe the rest of the queue since the connection is broken anyway
                 clearBufferQueue(aso);
                 break;
             }
@@ -118,23 +122,26 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
     }
 
     private boolean sendOutboundPacket(Channel forward, ByteBuf byteBuf) {
-        // Scenario A: Channel died right before sending. Manually release the polled packet.
         if (forward == null || !forward.isActive()) {
             ReferenceCountUtil.release(byteBuf);
             this.state = SessionState.DISCONNECTED;
             return false;
         }
 
-        // Construct target outbound wrapper sharing the duplicated payload buffer
-        DatagramPacket fwdPacket = new DatagramPacket(
-                byteBuf,
-                (InetSocketAddress) forward.remoteAddress()
-        );
+        InetSocketAddress recipient = (forward.remoteAddress() instanceof InetSocketAddress remote)
+                ? remote : null;
 
-        // Scenario B: Netty asynchronously transfers bytes to the network layer.
-        // Netty automatically manages the release of fwdPacket (and its content) upon completion.
+        if (recipient == null) {
+            ReferenceCountUtil.release(byteBuf);
+            log.error("Cannot forward UDP packet: relay recipient address is null");
+            this.state = SessionState.DISCONNECTED;
+            return false;
+        }
+
+        DatagramPacket fwdPacket = new DatagramPacket(byteBuf, recipient);
         forward.writeAndFlush(fwdPacket).addListener((ChannelFutureListener) future -> {
             if (!future.isSuccess()) {
+                log.warn("Failed to write UDP packet to relay {}: {}", recipient, future.cause().getMessage());
                 this.state = SessionState.DISCONNECTED;
                 future.channel().close();
             }
@@ -144,6 +151,7 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
     }
 
     private void clearBufferQueue(Aso aso) {
+        if (aso == null) return;
         ByteBuf byteBuf;
         while ((byteBuf = aso.getPacketBuffer().poll()) != null) {
             ReferenceCountUtil.release(byteBuf);
@@ -152,13 +160,18 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        Aso aso = bus.asos.getAsoByBind(ctx.channel());
+        clearBufferQueue(aso);
         super.channelInactive(ctx);
     }
 
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-        // Do NOT call ctx.fireExceptionCaught(cause) here since this is the tail handler
+        log.warn("Exception in client UdpRelayHandler: {}", cause.getMessage());
+        Aso aso = bus.asos.getAsoByBind(ctx.channel());
+        clearBufferQueue(aso);
         ctx.close();
     }
 }
+
 

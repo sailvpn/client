@@ -203,9 +203,8 @@ public class DtlsHandler extends ChannelDuplexHandler {
         InetSocketAddress peer = (packet != null && packet.sender() != null)
                 ? packet.sender()
                 : (InetSocketAddress) context.channel().remoteAddress();
-        InetSocketAddress local = (packet != null && packet.recipient() != null)
-                ? packet.recipient()
-                : (InetSocketAddress) context.channel().localAddress();
+        // Always null on the client so the OS kernel routes from the bound socket cleanly
+        InetSocketAddress local = null;
 
         int maxAppSize = sslEngine.getSession().getApplicationBufferSize();
         ByteBuf appInBuf = context.alloc().directBuffer(maxAppSize);
@@ -410,7 +409,7 @@ public class DtlsHandler extends ChannelDuplexHandler {
                                 netOutBuf.writerIndex(bytesProduced);
                                 // Complete caller's promise only on the final DTLS record
                                 ChannelPromise writePromise = appOut.hasRemaining() ? ctx.voidPromise() : promise;
-                                ctx.write(new DatagramPacket(netOutBuf, packet.recipient(), packet.sender()), writePromise);
+                                ctx.write(new DatagramPacket(netOutBuf, packet.recipient(), null), writePromise);
                                 netOutBuf = null; // Ownership transferred to Netty outbound pipeline
                             } else if (!appOut.hasRemaining()) {
                                 promise.setSuccess();
@@ -503,7 +502,7 @@ public class DtlsHandler extends ChannelDuplexHandler {
      * Retransmits all DTLS records belonging to the last outbound handshake flight.
      */
     private void retransmitLastMessage() {
-        if (outboundMessageFragments == null || lastRecipient == null || lastSender == null) {
+        if (outboundMessageFragments == null || lastRecipient == null) {
             return;
         }
 
