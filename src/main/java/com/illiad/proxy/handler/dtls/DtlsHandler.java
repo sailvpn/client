@@ -25,9 +25,7 @@ import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLParameters;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
+import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -47,7 +45,8 @@ import static javax.net.ssl.SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING;
 @Slf4j
 public class DtlsHandler extends ChannelDuplexHandler {
 
-    private static final int FRAGMENT_SIZE = 1200;
+    private static final int FRAGMENT_SIZE = 900;
+    private static final int MAX_PENDING_HANDSHAKE_PACKETS = 32;
     private static final long RETRANSMIT_INTERVAL_MS = 1000;
     private static final long HANDSHAKE_TIMEOUT_SEC = 10;
 
@@ -61,6 +60,11 @@ public class DtlsHandler extends ChannelDuplexHandler {
     private SSLEngine sslEngine;
     private volatile ChannelHandlerContext context;
     private ScheduledFuture<?> timeoutFuture;
+
+    // Queue for inbound packets arriving while delegated SSL tasks run on background threads
+    private boolean taskRunning = false;
+    private final Queue<DatagramPacket> pendingHandshakePackets = new ArrayDeque<>();
+
 
     // DTLS retransmission state (RFC 6347 Section 4.2.4)
     private ScheduledFuture<?> retransmitFuture;
@@ -191,19 +195,30 @@ public class DtlsHandler extends ChannelDuplexHandler {
     }
 
     /**
-     * Advances the DTLS handshake state machine for both initial and post-handshake phases.
-     * Drops offending datagrams on SSLException and relies on armHandshakeTimeout() as the hard deadline.
+     * Advances the DTLS handshake state machine using a unified FIFO queue for all inbound datagrams.
      *
-     * @param packet Incoming DatagramPacket, or null when initiated locally or resuming after NEED_TASK.
+     * @param incomingPacket Incoming DatagramPacket, or null when initiated locally or resuming after NEED_TASK.
      */
-    private void doHandshake(DatagramPacket packet) {
+    private void doHandshake(DatagramPacket incomingPacket) {
+        if (incomingPacket != null) {
+            if (pendingHandshakePackets.size() >= MAX_PENDING_HANDSHAKE_PACKETS) {
+                log.debug("Dropping excess handshake datagram: queue full");
+                incomingPacket.release();
+                return;
+            }
+            pendingHandshakePackets.offer(incomingPacket);
+        }
+
+        if (taskRunning) {
+            return;
+        }
+
         armHandshakeTimeout();
 
-        ByteBuffer netIn = (packet != null) ? packet.content().nioBuffer() : null;
-        InetSocketAddress peer = (packet != null && packet.sender() != null)
-                ? packet.sender()
-                : (InetSocketAddress) context.channel().remoteAddress();
-        // Always null on the client so the OS kernel routes from the bound socket cleanly
+        DatagramPacket currentPacket = null;
+        ByteBuffer netIn = null;
+        // Client: (InetSocketAddress) context.channel().remoteAddress(); Server: peerAddress
+        InetSocketAddress peer = (InetSocketAddress) context.channel().remoteAddress();
         InetSocketAddress local = null;
 
         int maxAppSize = sslEngine.getSession().getApplicationBufferSize();
@@ -214,8 +229,24 @@ public class DtlsHandler extends ChannelDuplexHandler {
 
             while (hsStatus != NOT_HANDSHAKING) {
                 if (hsStatus == NEED_UNWRAP) {
+                    // Pull next queued datagram only when the current datagram is fully drained
+                    while (netIn == null || !netIn.hasRemaining()) {
+                        if (currentPacket != null) {
+                            currentPacket.release();
+                            currentPacket = null;
+                        }
+                        currentPacket = pendingHandshakePackets.poll();
+                        if (currentPacket == null) {
+                            break;
+                        }
+                        netIn = currentPacket.content().nioBuffer();
+                        if (currentPacket.sender() != null) {
+                            peer = currentPacket.sender();
+                        }
+                    }
+
                     if (netIn == null || !netIn.hasRemaining()) {
-                        break; // Wait for the next inbound datagram
+                        break; // Queue is empty; wait for the next inbound datagram
                     }
 
                     ByteBuffer appIn = appInBuf.nioBuffer(0, maxAppSize);
@@ -223,7 +254,9 @@ public class DtlsHandler extends ChannelDuplexHandler {
                     Status uStatus = result.getStatus();
 
                     if (uStatus == Status.BUFFER_UNDERFLOW) {
-                        break; // Incomplete DTLS record; wait for next datagram
+                        // Incomplete trailing record; discard remainder and try next queued packet
+                        netIn.position(netIn.limit());
+                        continue;
                     } else if (uStatus == Status.BUFFER_OVERFLOW) {
                         appInBuf.release();
                         maxAppSize = sslEngine.getSession().getApplicationBufferSize();
@@ -274,7 +307,6 @@ public class DtlsHandler extends ChannelDuplexHandler {
                     }
 
                 } else if (hsStatus == NEED_WRAP) {
-                    // Wrap and send one JSSE-fragmented DTLS record per iteration
                     wrapAndSendHandshakeRecord(peer, local);
 
                 } else if (hsStatus == NEED_TASK) {
@@ -285,15 +317,18 @@ public class DtlsHandler extends ChannelDuplexHandler {
                     }
 
                     if (!tasks.isEmpty()) {
+                        taskRunning = true;
                         AtomicInteger remainingTasks = new AtomicInteger(tasks.size());
                         for (Runnable currentTask : tasks) {
                             sslTaskExecutor.execute(() -> {
                                 try {
                                     currentTask.run();
                                 } finally {
-                                    // Resume handshake on the EventLoop once all tasks finish
                                     if (remainingTasks.decrementAndGet() == 0) {
-                                        context.executor().execute(() -> doHandshake(null));
+                                        context.executor().execute(() -> {
+                                            taskRunning = false;
+                                            doHandshake(null);
+                                        });
                                     }
                                 }
                             });
@@ -311,22 +346,27 @@ public class DtlsHandler extends ChannelDuplexHandler {
 
             // Check if handshake (initial or post-handshake) is completely finished
             if (hsStatus == NOT_HANDSHAKING) {
+                // Note: On server side, use stopRetransmitTimer() here to keep RFC 6347 last-flight retention
                 cancelRetransmission();
                 cancelHandshakeTimeout();
 
                 if (handshakePromise.trySuccess(context.channel())) {
                     log.info("DTLS handshake completed for channel {}", context.channel());
                 }
+
+                // Forward any early application packets that arrived right behind Finished
+                DatagramPacket earlyAppPacket;
+                while ((earlyAppPacket = pendingHandshakePackets.poll()) != null) {
+                    decrypt(earlyAppPacket);
+                }
             }
 
         } catch (SSLException e) {
-            // Drop the offending UDP datagram and keep waiting;
-            // timeoutFuture will close the channel if the handshake never completes.
             log.debug("Ignoring DTLS exception during handshake: {}", e.getMessage());
         } finally {
             appInBuf.release();
-            if (packet != null) {
-                packet.release();
+            if (currentPacket != null) {
+                currentPacket.release();
             }
         }
     }
@@ -532,6 +572,11 @@ public class DtlsHandler extends ChannelDuplexHandler {
      * Releases all timers, retained buffers, and SSLEngine resources.
      */
     private void cleanup() {
+        taskRunning = false;
+        DatagramPacket pending;
+        while ((pending = pendingHandshakePackets.poll()) != null) {
+            pending.release();
+        }
         cancelHandshakeTimeout();
         cancelRetransmission();
         if (currentFlightFragments != null) {
