@@ -1,4 +1,4 @@
-package com.illiad.proxy.codec.v5;
+package com.illiad.proxy.codec.socks;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandler;

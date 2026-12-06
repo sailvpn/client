@@ -1,4 +1,4 @@
-package com.illiad.proxy.codec.v5;
+package com.illiad.proxy.codec.socks;
 
 import com.illiad.proxy.codec.HeaderEncoder;
 import io.netty.buffer.ByteBuf;

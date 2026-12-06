@@ -1,7 +1,7 @@
 package com.illiad.proxy;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
-import com.illiad.proxy.codec.v5.V5InitReqDecoder;
+import com.illiad.proxy.codec.socks.V5InitReqDecoder;
 import com.illiad.proxy.handler.http.FrontHandler;
 import com.illiad.proxy.handler.udp.UdpFrontendHandler;
 import com.illiad.proxy.handler.socks.V5CommandHandler;

@@ -1,8 +1,8 @@
 package com.illiad.proxy.handler.http;
 
 import com.illiad.proxy.ParamBus;
-import com.illiad.proxy.codec.v5.PseudoResDecoder;
-import com.illiad.proxy.codec.v5.V5ClientDecoder;
+import com.illiad.proxy.codec.socks.PseudoResDecoder;
+import com.illiad.proxy.codec.socks.V5ClientDecoder;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
