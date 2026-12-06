@@ -1,6 +1,5 @@
-package com.illiad.proxy.codec.socks;
+package com.illiad.proxy.socks.codec;
 
-import com.illiad.proxy.codec.HeaderEncoder;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.channel.ChannelHandler.Sharable;

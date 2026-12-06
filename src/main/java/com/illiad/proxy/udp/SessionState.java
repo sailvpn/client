@@ -1,4 +1,4 @@
-package com.illiad.proxy.handler.udp;
+package com.illiad.proxy.udp;
 
 public enum SessionState {
     DISCONNECTED,

@@ -1,8 +1,8 @@
 package com.illiad.proxy;
 
-import com.illiad.proxy.codec.socks.V5ServerEncoder;
+import com.illiad.proxy.socks.codec.V5ServerEncoder;
 import com.illiad.proxy.config.Params;
-import com.illiad.proxy.handler.socks.V5CommandHandler;
+import com.illiad.proxy.socks.handler.V5CommandHandler;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;

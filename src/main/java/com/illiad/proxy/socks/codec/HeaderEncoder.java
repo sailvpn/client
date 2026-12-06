@@ -1,4 +1,4 @@
-package com.illiad.proxy.codec;
+package com.illiad.proxy.socks.codec;
 
 import com.illiad.proxy.security.Secret;
 import io.netty.buffer.ByteBuf;

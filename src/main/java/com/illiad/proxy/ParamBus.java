@@ -1,11 +1,10 @@
 package com.illiad.proxy;
 
-import com.illiad.proxy.codec.socks.V5AddressDecoder;
-import com.illiad.proxy.codec.socks.V5ClientEncoder;
-import com.illiad.proxy.codec.socks.V5ServerEncoder;
+import com.illiad.proxy.socks.codec.V5AddressDecoder;
+import com.illiad.proxy.socks.codec.V5ClientEncoder;
+import com.illiad.proxy.socks.codec.V5ServerEncoder;
 import com.illiad.proxy.config.Params;
-import com.illiad.proxy.handler.Utils;
-import com.illiad.proxy.handler.udp.Udp;
+import com.illiad.proxy.udp.Udp;
 import com.illiad.proxy.security.Cert;
 import com.illiad.proxy.security.TokenManager;
 import com.illiad.proxy.security.Secret;

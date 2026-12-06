@@ -1,7 +1,7 @@
-package com.illiad.proxy.handler.http;
+package com.illiad.proxy.http;
 
 import com.illiad.proxy.ParamBus;
-import com.illiad.proxy.handler.socks.RelayHandler;
+import com.illiad.proxy.socks.handler.RelayHandler;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.*;
 import io.netty.handler.codec.socksx.v5.*;

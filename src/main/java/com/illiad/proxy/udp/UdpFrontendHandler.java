@@ -1,4 +1,4 @@
-package com.illiad.proxy.handler.udp;
+package com.illiad.proxy.udp;
 
 import com.illiad.proxy.ParamBus;
 import io.netty.buffer.ByteBuf;

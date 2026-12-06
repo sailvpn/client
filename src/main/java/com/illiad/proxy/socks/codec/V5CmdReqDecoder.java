@@ -1,4 +1,4 @@
-package com.illiad.proxy.codec.socks;
+package com.illiad.proxy.socks.codec;
 
 import com.illiad.proxy.ParamBus;
 import io.netty.buffer.ByteBuf;
@@ -13,17 +13,17 @@ import io.netty.handler.codec.socksx.v5.*;
 import java.util.List;
 
 /**
- * Decodes a single {@link Socks5CommandResponse} from the inbound {@link ByteBuf}s.
+ * Decodes a single {@link Socks5CommandRequest} from the inbound {@link ByteBuf}s.
  * On successful decode, this decoder will forward the received data to the next handler, so that
  * other handler can remove or replace this decoder later.  On failed decode, this decoder will
  * discard the received data, so that other handler closes the connection later.
  */
-public class V5ClientDecoder extends ReplayingDecoder<V5ClientDecoder.State> {
+
+public class V5CmdReqDecoder extends ReplayingDecoder<V5CmdReqDecoder.State> {
 
     private final ParamBus bus;
 
-    public V5ClientDecoder(ParamBus bus) {
-
+    public V5CmdReqDecoder(ParamBus bus) {
         super(State.INIT);
         this.bus = bus;
     }
@@ -38,13 +38,14 @@ public class V5ClientDecoder extends ReplayingDecoder<V5ClientDecoder.State> {
                         throw new DecoderException(
                                 "unsupported version: " + version + " (expected: " + SocksVersion.SOCKS5.byteValue() + ')');
                     }
-                    final Socks5CommandStatus status = Socks5CommandStatus.valueOf(in.readByte());
-                    in.skipBytes(1); // Reserved
-                    final Socks5AddressType addrType = Socks5AddressType.valueOf(in.readByte());
-                    final String addr = bus.v5AddressDecoder.decodeAddress(addrType, in);
-                    final int port = ByteBufUtil.readUnsignedShortBE(in);
 
-                    out.add(new DefaultSocks5CommandResponse(status, addrType, addr, port));
+                    final Socks5CommandType type = Socks5CommandType.valueOf(in.readByte());
+                    in.skipBytes(1); // RSV
+                    final Socks5AddressType dstAddrType = Socks5AddressType.valueOf(in.readByte());
+                    final String dstAddr = bus.v5AddressDecoder.decodeAddress(dstAddrType, in);
+                    final int dstPort = ByteBufUtil.readUnsignedShortBE(in);
+
+                    out.add(new DefaultSocks5CommandRequest(type, dstAddrType, dstAddr, dstPort));
                     checkpoint(State.SUCCESS);
                 }
                 case SUCCESS: {
@@ -57,6 +58,7 @@ public class V5ClientDecoder extends ReplayingDecoder<V5ClientDecoder.State> {
                 }
                 case FAILURE: {
                     in.skipBytes(actualReadableBytes());
+                    ctx.pipeline().remove(this);
                     break;
                 }
             }
@@ -66,15 +68,15 @@ public class V5ClientDecoder extends ReplayingDecoder<V5ClientDecoder.State> {
     }
 
     private void fail(List<Object> out, Exception cause) {
-        if (!(cause instanceof DecoderException)) {
-            cause = new DecoderException(cause);
-        }
-
         checkpoint(State.FAILURE);
 
-        Socks5Message m = new DefaultSocks5CommandResponse(
-                Socks5CommandStatus.FAILURE, Socks5AddressType.IPv4, null, 0);
-        m.setDecoderResult(DecoderResult.failure(cause));
+        Socks5Message m = new DefaultSocks5CommandRequest(
+                Socks5CommandType.CONNECT, Socks5AddressType.IPv4, "0.0.0.0", 1);
+        if (cause instanceof DecoderException) {
+            m.setDecoderResult(DecoderResult.failure(cause));
+        } else {
+            m.setDecoderResult(DecoderResult.failure(new DecoderException(cause)));
+        }
         out.add(m);
     }
 

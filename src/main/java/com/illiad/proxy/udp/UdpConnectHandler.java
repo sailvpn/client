@@ -1,8 +1,8 @@
-package com.illiad.proxy.handler.udp;
+package com.illiad.proxy.udp;
 
 import com.illiad.proxy.ParamBus;
-import com.illiad.proxy.codec.socks.PseudoResDecoder;
-import com.illiad.proxy.codec.socks.V5ClientDecoder;
+import com.illiad.proxy.socks.codec.PseudoResDecoder;
+import com.illiad.proxy.socks.codec.V5ClientDecoder;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.*;
 import io.netty.channel.socket.SocketChannel;

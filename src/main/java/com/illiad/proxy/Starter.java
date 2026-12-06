@@ -1,10 +1,10 @@
 package com.illiad.proxy;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
-import com.illiad.proxy.codec.socks.V5InitReqDecoder;
-import com.illiad.proxy.handler.http.FrontHandler;
-import com.illiad.proxy.handler.udp.UdpFrontendHandler;
-import com.illiad.proxy.handler.socks.V5CommandHandler;
+import com.illiad.proxy.socks.codec.V5InitReqDecoder;
+import com.illiad.proxy.http.FrontHandler;
+import com.illiad.proxy.udp.UdpFrontendHandler;
+import com.illiad.proxy.socks.handler.V5CommandHandler;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.*;

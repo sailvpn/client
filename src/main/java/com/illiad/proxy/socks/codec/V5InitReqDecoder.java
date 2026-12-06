@@ -1,35 +1,35 @@
-package com.illiad.proxy.codec.socks;
+package com.illiad.proxy.socks.codec;
 
-import com.illiad.proxy.ParamBus;
 import io.netty.buffer.ByteBuf;
-import io.netty.buffer.ByteBufUtil;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.DecoderException;
 import io.netty.handler.codec.DecoderResult;
 import io.netty.handler.codec.ReplayingDecoder;
 import io.netty.handler.codec.socksx.SocksVersion;
-import io.netty.handler.codec.socksx.v5.*;
+import io.netty.handler.codec.socksx.v5.DefaultSocks5InitialRequest;
+import io.netty.handler.codec.socksx.v5.Socks5AuthMethod;
+import io.netty.handler.codec.socksx.v5.Socks5InitialRequest;
+import io.netty.handler.codec.socksx.v5.Socks5Message;
 
 import java.util.List;
 
 /**
- * Decodes a single {@link Socks5CommandRequest} from the inbound {@link ByteBuf}s.
- * On successful decode, this decoder will forward the received data to the next handler, so that
- * other handler can remove or replace this decoder later.  On failed decode, this decoder will
- * discard the received data, so that other handler closes the connection later.
+ * Decodes a single {@link Socks5InitialRequest} from the inbound {@link ByteBuf}s.
+ * On successful decode, this decoder will forward the received data to the next handler, On failed decode, this decoder will
+ * discard the received data, the decoder remove itself upon exiting.
  */
-
-public class V5CmdReqDecoder extends ReplayingDecoder<V5CmdReqDecoder.State> {
-
-    private final ParamBus bus;
-
-    public V5CmdReqDecoder(ParamBus bus) {
+public class V5InitReqDecoder extends ReplayingDecoder<V5InitReqDecoder.State> {
+    public V5InitReqDecoder() {
         super(State.INIT);
-        this.bus = bus;
     }
 
     @Override
     protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
+
+        if (in.writerIndex() == in.readerIndex()) {
+            return;
+        }
+
         try {
             switch (state()) {
                 case INIT: {
@@ -39,13 +39,14 @@ public class V5CmdReqDecoder extends ReplayingDecoder<V5CmdReqDecoder.State> {
                                 "unsupported version: " + version + " (expected: " + SocksVersion.SOCKS5.byteValue() + ')');
                     }
 
-                    final Socks5CommandType type = Socks5CommandType.valueOf(in.readByte());
-                    in.skipBytes(1); // RSV
-                    final Socks5AddressType dstAddrType = Socks5AddressType.valueOf(in.readByte());
-                    final String dstAddr = bus.v5AddressDecoder.decodeAddress(dstAddrType, in);
-                    final int dstPort = ByteBufUtil.readUnsignedShortBE(in);
+                    final int authMethodCnt = in.readUnsignedByte();
 
-                    out.add(new DefaultSocks5CommandRequest(type, dstAddrType, dstAddr, dstPort));
+                    final Socks5AuthMethod[] authMethods = new Socks5AuthMethod[authMethodCnt];
+                    for (int i = 0; i < authMethodCnt; i++) {
+                        authMethods[i] = Socks5AuthMethod.valueOf(in.readByte());
+                    }
+
+                    out.add(new DefaultSocks5InitialRequest(authMethods));
                     checkpoint(State.SUCCESS);
                 }
                 case SUCCESS: {
@@ -70,8 +71,7 @@ public class V5CmdReqDecoder extends ReplayingDecoder<V5CmdReqDecoder.State> {
     private void fail(List<Object> out, Exception cause) {
         checkpoint(State.FAILURE);
 
-        Socks5Message m = new DefaultSocks5CommandRequest(
-                Socks5CommandType.CONNECT, Socks5AddressType.IPv4, "0.0.0.0", 1);
+        Socks5Message m = new DefaultSocks5InitialRequest(Socks5AuthMethod.NO_AUTH);
         if (cause instanceof DecoderException) {
             m.setDecoderResult(DecoderResult.failure(cause));
         } else {
@@ -81,8 +81,8 @@ public class V5CmdReqDecoder extends ReplayingDecoder<V5CmdReqDecoder.State> {
     }
 
     enum State {
-        INIT,
-        SUCCESS,
+        INIT, 
+        SUCCESS, 
         FAILURE
     }
 }

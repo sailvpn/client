@@ -1,4 +1,4 @@
-package com.illiad.proxy.handler.socks;
+package com.illiad.proxy.socks.handler;
 
 import com.illiad.proxy.ParamBus;
 import io.netty.buffer.ByteBuf;
