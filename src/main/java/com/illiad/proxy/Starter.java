@@ -3,11 +3,14 @@ package com.illiad.proxy;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.illiad.proxy.codec.v5.V5InitReqDecoder;
 import com.illiad.proxy.handler.http.FrontHandler;
-import com.illiad.proxy.handler.v5.V5CommandHandler;
+import com.illiad.proxy.handler.udp.UdpFrontendHandler;
+import com.illiad.proxy.handler.socks.V5CommandHandler;
+import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.*;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
+import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import jakarta.annotation.PostConstruct;
@@ -27,6 +30,8 @@ public class Starter {
     private final EventLoopGroup socksBossGroup = new NioEventLoopGroup(1);
     private final EventLoopGroup socksWorkerGroup = new NioEventLoopGroup(2);
 
+    private final EventLoopGroup udpWorkerGroup = new NioEventLoopGroup(2);
+
     private final EventLoopGroup httpBossGroup = new NioEventLoopGroup(1);
     private final EventLoopGroup httpWorkerGroup = new NioEventLoopGroup(2);
 
@@ -42,6 +47,7 @@ public class Starter {
 
         startSocks();
         startHttp();
+        startUdp();
     }
 
     @PreDestroy
@@ -52,6 +58,7 @@ public class Starter {
         socksBossGroup.shutdownGracefully();
         httpWorkerGroup.shutdownGracefully();
         httpBossGroup.shutdownGracefully();
+        udpWorkerGroup.shutdownGracefully();
 
         // Shutdown token manager
         bus.tokenManager.shutdown();
@@ -98,5 +105,22 @@ public class Starter {
         Channel channel = bh.bind(bus.params.getHttpPort()).sync().channel();
         channels.add(channel);
         System.out.println("HTTP server started on port " + bus.params.getHttpPort());
+    }
+
+    private void startUdp() throws InterruptedException {
+        Bootstrap ub = new Bootstrap();
+        ub.group(udpWorkerGroup)
+                .channel(NioDatagramChannel.class)
+                .handler(new ChannelInitializer<NioDatagramChannel>() {
+                    @Override
+                    protected void initChannel(NioDatagramChannel ch) {
+                        ch.pipeline().addLast(new UdpFrontendHandler(bus));
+                    }
+                });
+
+        Channel channel = ub.bind(bus.params.getUdpport()).sync().channel();
+        bus.udp.setFrontend(channel); // Initialize Frontend for UDP MUX
+        channels.add(channel);
+        System.out.println("UDP server started on port " + bus.params.getUdpport());
     }
 }

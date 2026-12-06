@@ -1,12 +1,8 @@
 package com.illiad.proxy;
 
-import com.illiad.proxy.codec.v5.V5InitReqDecoder;
 import com.illiad.proxy.codec.v5.V5ServerEncoder;
 import com.illiad.proxy.config.Params;
-import com.illiad.proxy.handler.v5.V5CommandHandler;
-import io.netty.channel.ChannelPipeline;
-import io.netty.channel.socket.SocketChannel;
-import io.netty.handler.logging.LoggingHandler;
+import com.illiad.proxy.handler.socks.V5CommandHandler;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;

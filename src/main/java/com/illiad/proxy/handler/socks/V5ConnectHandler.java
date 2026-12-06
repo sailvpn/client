@@ -1,4 +1,4 @@
-package com.illiad.proxy.handler.v5;
+package com.illiad.proxy.handler.socks;
 
 import com.illiad.proxy.ParamBus;
 import com.illiad.proxy.codec.v5.PseudoResDecoder;

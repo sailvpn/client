@@ -5,7 +5,7 @@ import com.illiad.proxy.codec.v5.V5ClientEncoder;
 import com.illiad.proxy.codec.v5.V5ServerEncoder;
 import com.illiad.proxy.config.Params;
 import com.illiad.proxy.handler.Utils;
-import com.illiad.proxy.handler.udp.Asos;
+import com.illiad.proxy.handler.udp.Udp;
 import com.illiad.proxy.security.Cert;
 import com.illiad.proxy.security.TokenManager;
 import com.illiad.proxy.security.Secret;
@@ -25,13 +25,13 @@ public class ParamBus {
     public final TokenManager tokenManager;
     public final Cert cert;
     public final Secret secret;
-    public final Asos asos;
+    public final Udp udp;
     public final Utils utils;
 
     public ParamBus(Params params, HandlerNamer namer, V5ServerEncoder v5ServerEncoder,
                     V5ClientEncoder v5ClientEncoder, V5AddressDecoder v5AddressDecoder,
                     TokenManager tokenManager, Cert cert, Secret secret,
-                    Asos asos, Utils utils) {
+                    Udp udp, Utils utils) {
         this.params = params;
         this.namer = namer;
         this.v5ServerEncoder = v5ServerEncoder;
@@ -40,7 +40,7 @@ public class ParamBus {
         this.tokenManager = tokenManager;
         this.cert = cert;
         this.secret = secret;
-        this.asos = asos;
+        this.udp = udp;
         this.utils = utils;
     }
 }

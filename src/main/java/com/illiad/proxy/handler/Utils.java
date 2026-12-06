@@ -7,6 +7,7 @@ import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.*;
 import io.netty.handler.codec.socksx.v5.Socks5AddressType;
+import io.netty.handler.codec.socksx.v5.Socks5CommandType;
 import io.netty.util.NetUtil;
 import io.netty.util.ReferenceCountUtil;
 import org.springframework.stereotype.Component;
@@ -15,7 +16,7 @@ import java.net.*;
 
 @Component
 public class Utils {
-
+    public final Socks5CommandType UDP_MUX = new Socks5CommandType(0x04, "UDP_MUX");
     public final String IPV4_ZERO_Addr = "0.0.0.0";
     public final int IPV4_ZERO_PORT = 0;
     public final String associateFailed = "Creating binding failed";
