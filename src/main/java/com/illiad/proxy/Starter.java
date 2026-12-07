@@ -111,6 +111,7 @@ public class Starter {
         Bootstrap ub = new Bootstrap();
         ub.group(udpWorkerGroup)
                 .channel(NioDatagramChannel.class)
+                .option(ChannelOption.TCP_NODELAY, true)
                 .handler(new ChannelInitializer<NioDatagramChannel>() {
                     @Override
                     protected void initChannel(NioDatagramChannel ch) {
