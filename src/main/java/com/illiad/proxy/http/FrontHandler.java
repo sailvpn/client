@@ -21,8 +21,11 @@ import io.netty.util.ByteProcessor;
 import io.netty.util.CharsetUtil;
 import lombok.Getter;
 
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Queue;
 
 public class FrontHandler extends ByteToMessageDecoder {
@@ -120,11 +123,12 @@ public class FrontHandler extends ByteToMessageDecoder {
     @Override
     protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
         // --- STATE 3: TUNNEL IS ACTIVE (ON) ---
-        // Permanent frontline routing: instantly forward all raw binary/encrypted frames
+        // Permanent frontline routing: instantly forward all raw binary/encrypted frames zero-copy
         if (state == TunnelState.ON) {
             if (outbound != null && outbound.isActive()) {
-                ByteBuf data = in.readBytes(in.readableBytes());
-                outbound.writeAndFlush(data);
+                if (in.readableBytes() > 0) {
+                    outbound.writeAndFlush(in.readRetainedSlice(in.readableBytes()));
+                }
             } else {
                 in.skipBytes(in.readableBytes());
                 ctx.fireExceptionCaught(new ProxyConnectException(
@@ -135,11 +139,10 @@ public class FrontHandler extends ByteToMessageDecoder {
         }
 
         // --- STATE 2: TUNNEL IS CONNECTING ---
-        // Safely cache incoming byte frames without altering autoRead state
+        // Safely cache incoming byte frames zero-copy while upstream connects
         if (state == TunnelState.CONNECTING) {
             if (in.readableBytes() > 0) {
-                earlyBytesBuffer.offer(in.readBytes(in.readableBytes()));
-                ctx.fireChannelReadComplete(); // Keeps Netty's stream allocation engine moving
+                earlyBytesBuffer.offer(in.readRetainedSlice(in.readableBytes()));
             }
             return;
         }
@@ -158,7 +161,7 @@ public class FrontHandler extends ByteToMessageDecoder {
         // Peek/slice out the header bytes cleanly from the stream without advancing reader index yet
         ByteBuf headerSlice = in.slice(in.readerIndex(), totalHeaderLength);
         String requestString = headerSlice.toString(CharsetUtil.UTF_8);
-        String lowerRequest = requestString.toLowerCase(java.util.Locale.ROOT);
+        String lowerRequest = requestString.toLowerCase(Locale.ROOT);
 
         String targetHost = null;
         int port = -1; // Sentinel value to verify valid parsing step boundaries
@@ -187,11 +190,11 @@ public class FrontHandler extends ByteToMessageDecoder {
                 String[] tokens = firstLine.split("\\s+");
 
                 if (tokens.length >= 2) {
-                    String method = tokens[0].toUpperCase(java.util.Locale.ROOT);
+                    String method = tokens[0].toUpperCase(Locale.ROOT);
                     String uri = tokens[1];
 
                     if ("CONNECT".equals(method)) {
-                        if (port == -1) port = 443; // Standard signature tracking profile
+                        if (port == -1) port = 443;
                         if (uri.contains(":")) {
                             String[] parts = uri.split(":");
                             targetHost = parts[0];
@@ -202,7 +205,7 @@ public class FrontHandler extends ByteToMessageDecoder {
                     } else if (targetHost == null) {
                         // Extract domain names out of absolute paths for standard HTTP requests
                         if (uri.startsWith("http://") || uri.startsWith("https://")) {
-                            java.net.URI parsedUri = new java.net.URI(uri);
+                            URI parsedUri = new URI(uri);
                             targetHost = parsedUri.getHost();
                             port = parsedUri.getPort();
                         }
@@ -226,7 +229,6 @@ public class FrontHandler extends ByteToMessageDecoder {
             ctx.close();
             return;
         }
-
         // --- UNIFIED TUNNEL STATE SHIFT ---
         this.isConnectMethod = lowerRequest.startsWith("connect");
         this.state = TunnelState.CONNECTING;
@@ -236,22 +238,21 @@ public class FrontHandler extends ByteToMessageDecoder {
             // 1. Skip over the proxy CONNECT header completely so it never reaches remote TLS engines
             in.skipBytes(totalHeaderLength);
 
-            // 2. Pull out the trailing bytes (the binary TLS Client Hello) and place them FIRST into the FIFO queue
+            // 2. Pull out the trailing bytes (the binary TLS Client Hello) zero-copy into the FIFO queue
             if (in.readableBytes() > 0) {
-                earlyBytesBuffer.offer(in.readBytes(in.readableBytes()));
+                earlyBytesBuffer.offer(in.readRetainedSlice(in.readableBytes()));
             }
         } else {
             // B. PLAINTEXT HTTP TRACK (GET/POST/FETCH):
-            // 1. Normalize and pack headers into FIFO Position #1
             int firstLineEnd = requestString.indexOf("\r\n");
             String firstLine = requestString.substring(0, firstLineEnd);
             String[] tokens = firstLine.split("\\s+");
 
             if (tokens.length >= 2 && (tokens[1].startsWith("http://") || tokens[1].startsWith("https://"))) {
-                ByteBuf headerBuffer = ctx.alloc().buffer();
+                ByteBuf headerBuffer = ctx.alloc().buffer(totalHeaderLength);
                 try {
-                    // Rewrite absolute path "GET http://sina.com.cn" -> relative path "GET /index.html"
-                    java.net.URI parsedUri = new java.net.URI(tokens[1]);
+                    // Rewrite absolute path "GET http://example.com" -> "GET /index.html"
+                    URI parsedUri = new URI(tokens[1]);
                     String rawPath = parsedUri.getRawPath();
                     String relativePath = (rawPath == null || rawPath.isEmpty()) ? "/" : rawPath;
                     if (parsedUri.getRawQuery() != null) {
@@ -259,33 +260,33 @@ public class FrontHandler extends ByteToMessageDecoder {
                     }
 
                     String newFirstLine = tokens[0] + " " + relativePath + " " + tokens[2] + "\r\n";
-                    headerBuffer.writeBytes(newFirstLine.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    headerBuffer.writeBytes(newFirstLine.getBytes(StandardCharsets.UTF_8));
 
                     in.skipBytes(firstLineEnd + 2); // Skip the absolute first line from input stream
-                    headerBuffer.writeBytes(in.readBytes(totalHeaderLength - (firstLineEnd + 2))); // Copy all other headers
+                    // Copy remaining headers directly from 'in' without allocating an intermediate ByteBuf
+                    headerBuffer.writeBytes(in, totalHeaderLength - (firstLineEnd + 2));
 
-                    earlyBytesBuffer.offer(headerBuffer.retain()); // Headers offered first
+                    earlyBytesBuffer.offer(headerBuffer); // Ownership transferred to queue (refCnt == 1)
+                    headerBuffer = null;
                 } catch (Exception ex) {
-                    headerBuffer.release();
                     in.skipBytes(in.readableBytes());
                     ctx.close();
                     return;
                 } finally {
-                    headerBuffer.release(); // Balance local instant tracking footprint allocation
+                    if (headerBuffer != null) {
+                        headerBuffer.release();
+                    }
                 }
             } else {
-                // Verbatim safe fallback tracking execution allocation
-                earlyBytesBuffer.offer(in.readBytes(totalHeaderLength).retain());
+                // Zero-copy slice with refCnt == 1 (no extra .retain())
+                earlyBytesBuffer.offer(in.readRetainedSlice(totalHeaderLength));
             }
 
-            // 2. Pull out trailing payload bytes (e.g. POST Body details) and place them SECOND into the FIFO queue
+            // 2. Pull out trailing payload bytes (e.g. POST Body details) zero-copy into the FIFO queue
             if (in.readableBytes() > 0) {
-                earlyBytesBuffer.offer(in.readBytes(in.readableBytes()));
+                earlyBytesBuffer.offer(in.readRetainedSlice(in.readableBytes()));
             }
         }
-
-        // 3. Freeze incoming kernel reads until our SOCKS channel establishes its connection handshake
-        // ctx.channel().config().setAutoRead(false);
 
         // --- CASCADING OUTBOUND HANDSHAKE BOOTSTRAP ---
         Socks5CommandRequest socksReq = new DefaultSocks5CommandRequest(
@@ -295,10 +296,17 @@ public class FrontHandler extends ByteToMessageDecoder {
                 port
         );
 
+        String sni = bus.params.getSni();
+        if (sni == null || sni.isEmpty()) {
+            sni = bus.params.getRemoteHost();
+        }
+        final String finalSni = sni;
+
         final Bootstrap b = new Bootstrap();
         b.group(ctx.channel().eventLoop())
                 .channel(NioSocketChannel.class)
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 10000)
+                .option(ChannelOption.TCP_NODELAY, true)
                 .handler(new ChannelInitializer<SocketChannel>() {
                     @Override
                     protected void initChannel(SocketChannel sc) {
@@ -309,7 +317,8 @@ public class FrontHandler extends ByteToMessageDecoder {
                 .addListener((ChannelFutureListener) future -> {
                     if (future.isSuccess()) {
                         outbound = future.channel();
-                        SslHandler sslHandler = bus.cert.sslCtx.newHandler(outbound.alloc(), bus.params.getRemoteHost(), bus.params.getRemotePort());
+                        SslHandler sslHandler = bus.cert.sslCtx.newHandler(
+                                outbound.alloc(), finalSni, bus.params.getRemotePort());
                         ChannelPipeline pipeline = outbound.pipeline();
                         pipeline.addLast(sslHandler);
 
@@ -349,6 +358,5 @@ public class FrontHandler extends ByteToMessageDecoder {
                     }
                 });
     }
-
 }
 
