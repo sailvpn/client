@@ -120,9 +120,9 @@ public class Starter {
                     }
                 });
 
-        Channel channel = ub.bind(bus.params.getUdpport()).sync().channel();
+        Channel channel = ub.bind(bus.params.getUdpPort()).sync().channel();
         bus.udp.setFrontend(channel); // Initialize Frontend for UDP MUX
         channels.add(channel);
-        System.out.println("UDP server started on port " + bus.params.getUdpport());
+        System.out.println("UDP server started on port " + bus.params.getUdpPort());
     }
 }

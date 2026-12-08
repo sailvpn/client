@@ -11,7 +11,7 @@ public class Params {
     // Default values are set directly; Spring overrides them if found in a config file
     private int localPort = 1080;
     // default UDP port
-    private int udpport = 1081;
+    private int udpPort = 1081;
     private String localHost = "127.0.0.1";
     private int httpPort = 8080;
     private String remoteHost = "127.0.0.1";
