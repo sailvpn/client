@@ -18,6 +18,8 @@ params.remotePort=443
 # ===================================================================
 # local SOCKS5 port, no username/password needed
 params.localPort=1080
+# UDP is supported via SOCKS5 build-in UDP relay
+params.udpPort=1081
 
 # local HTTP/HTTPS port, blind forward
 params.httpPort=8080

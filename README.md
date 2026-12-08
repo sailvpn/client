@@ -69,8 +69,9 @@ params.sni=your-server.com
 # Local Proxy Ports
 # ===================================================================
 # local SOCKS5 port, no username/password needed
-# UDP is supported via SOCKS5 buiid-in UDP relay
 params.localPort=1080
+# UDP is supported via SOCKS5 build-in UDP relay
+params.udpPort=1081
 # local HTTP/HTTPS port, blind forward
 params.httpPort=8080
 params.localHost=127.0.0.1
